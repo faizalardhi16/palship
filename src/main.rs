@@ -67,7 +67,7 @@ fn main() -> anyhow::Result<()> {
             log::info!("▶️  Running pipeline: {} manually", cfg.name);
             let rt = tokio::runtime::Runtime::new()?;
             let store = std::sync::Arc::new(std::sync::Mutex::new(store::Store::open(&dir)?));
-            rt.block_on(runner::run_pipeline(&dir, cfg, "manual", None, Some(store)))?;
+            rt.block_on(runner::run_pipeline(&dir, cfg, "manual", None, None, Some(store)))?;
         }
     }
 

@@ -1,8 +1,8 @@
 [package]
 name = "palship"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Palship — minimal self-hosted CI/CD. Single binary, YAML pipeline, webhook trigger, dark dashboard."
+description = "Palship — minimal self-hosted CI/CD. Single binary, .palship YAML pipeline, Jenkins-style dashboard, webhook trigger."
 
 [[bin]]
 name = "palship"

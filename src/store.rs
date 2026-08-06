@@ -15,6 +15,10 @@ pub struct BuildSummary {
     pub duration_ms: Option<i64>,
     pub stages_total: usize,
     pub stages_passed: usize,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub stage_statuses: Vec<(String, String)>, // (stage name, status) for pipeline view
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,14 +76,20 @@ impl Store {
                 ts TEXT NOT NULL
             );",
         )?;
+        // v0.2.0 migration: branch column (ignore if already exists)
+        let _ = conn.execute("ALTER TABLE builds ADD COLUMN branch TEXT", []);
         Ok(Store { conn })
     }
 
     pub fn create_build(&mut self, pipeline: &str, trigger: &str) -> anyhow::Result<i64> {
+        self.create_build_with_branch(pipeline, trigger, None)
+    }
+
+    pub fn create_build_with_branch(&mut self, pipeline: &str, trigger: &str, branch: Option<&str>) -> anyhow::Result<i64> {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         self.conn.execute(
-            "INSERT INTO builds (pipeline, trigger, status, started) VALUES (?1, ?2, 'queued', ?3)",
-            params![pipeline, trigger, now],
+            "INSERT INTO builds (pipeline, trigger, status, started, branch) VALUES (?1, ?2, 'queued', ?3, ?4)",
+            params![pipeline, trigger, now, branch],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -160,9 +170,18 @@ impl Store {
         Ok(())
     }
 
+    /// Get (pipeline, trigger, branch) metadata for a build.
+    pub fn build_meta(&self, build_id: i64) -> anyhow::Result<(String, String, Option<String>)> {
+        Ok(self.conn.query_row(
+            "SELECT pipeline, trigger, branch FROM builds WHERE id = ?1",
+            params![build_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
     pub fn list_builds(&self, limit: i64) -> anyhow::Result<Vec<BuildSummary>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, pipeline, trigger, status, started, finished, duration_ms FROM builds ORDER BY id DESC LIMIT ?1",
+            "SELECT id, pipeline, trigger, status, started, finished, duration_ms, branch FROM builds ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], |r| {
             Ok(BuildSummary {
@@ -173,8 +192,10 @@ impl Store {
                 started: r.get(4)?,
                 finished: r.get(5)?,
                 duration_ms: r.get(6)?,
+                branch: r.get(7)?,
                 stages_total: 0,
                 stages_passed: 0,
+                stage_statuses: Vec::new(),
             })
         })?;
         let mut builds: Vec<BuildSummary> = Vec::new();
@@ -182,6 +203,7 @@ impl Store {
             let mut b = row?;
             b.stages_total = self.stages_total(b.id)?;
             b.stages_passed = self.stages_passed(b.id)?;
+            b.stage_statuses = self.stage_statuses(b.id)?;
             builds.push(b);
         }
         Ok(builds)
@@ -200,6 +222,22 @@ impl Store {
             params![build_id],
             |r| r.get(0),
         )?)
+    }
+
+    /// Stage statuses (name + status) for a build — used for the
+    /// Jenkins-style horizontal pipeline view on the dashboard.
+    pub fn stage_statuses(&self, build_id: i64) -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, status FROM stages WHERE build_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![build_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn list_stages(&self, build_id: i64) -> anyhow::Result<Vec<StageRecord>> {

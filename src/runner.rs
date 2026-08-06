@@ -1,21 +1,30 @@
 //! Runner — execute pipeline stages sequentially, capture logs, notify.
+//!
+//! v0.2.0: evaluates `if:` conditions, injects pipeline env + $BRANCH/$REPO_URL,
+//! and marks stages as `skipped` (condition) or `failed` (command error).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use crate::config::PipelineConfig;
+use crate::config::{self, PipelineConfig};
 use crate::store::Store;
 use crate::server::Broadcast;
 
 /// Run a pipeline. `trigger` is "webhook", "manual", or "cron".
+/// `branch` is the triggering branch (webhook) or None (manual → detected from git).
 pub async fn run_pipeline(
     dir: &Path,
     cfg: PipelineConfig,
     trigger: &str,
+    branch: Option<String>,
     broadcast: Option<Arc<Broadcast>>,
     store: Option<Arc<Mutex<Store>>>,
 ) -> anyhow::Result<bool> {
+    // Manual trigger: try to detect current git branch.
+    let branch = branch.or_else(|| detect_git_branch(dir));
+    log::info!("🌿 Branch: {}", branch.as_deref().unwrap_or("(unknown)"));
+
     let (build_id, _) = {
         let mut guard = match &store {
             Some(s) => Some(s.lock().unwrap()),
@@ -24,7 +33,7 @@ pub async fn run_pipeline(
         (
             guard
                 .as_mut()
-                .map(|s| s.create_build(&cfg.name, trigger))
+                .map(|s| s.create_build_with_branch(&cfg.name, trigger, branch.as_deref()))
                 .transpose()?
                 .unwrap_or(0),
             guard,
@@ -42,6 +51,23 @@ pub async fn run_pipeline(
     let total = cfg.stages.len();
 
     for stage in &cfg.stages {
+        // Condition gate (v0.2): `if: branch == "main"` etc.
+        if !config::eval_condition(stage.if_cond.as_deref(), branch.as_deref()) {
+            let stage_id = match &store {
+                Some(s) => {
+                    let mut g = s.lock().unwrap();
+                    let id = g.create_stage(build_id, &stage.name)?;
+                    g.set_stage_status(id, "skipped")?;
+                    g.add_log(id, "info", &format!("⏭️ Skipped — condition not met ({})", stage.if_cond.as_deref().unwrap_or("")))?;
+                    id
+                }
+                None => 0,
+            };
+            emit(broadcast.as_ref(), "stage_skipped", &build_id, &stage.name, "", "skipped", None);
+            log::info!("⏭️  Stage: {} — skipped (condition)", stage.name);
+            continue;
+        }
+
         // Skip stage if previous failed and this stage requires success
         if !prev_ok && !stage.on_failure {
             let stage_id = match &store {
@@ -73,14 +99,18 @@ pub async fn run_pipeline(
         let start = std::time::Instant::now();
         let stage_dir = stage.dir.as_ref().map(|d| dir.join(d)).unwrap_or_else(|| dir.to_path_buf());
 
-        let mut child = match Command::new("sh")
-            .arg("-c")
-            .arg(&stage.command)
-            .current_dir(&stage_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+        // Build env: pipeline env + standard CI vars.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(&stage.command).current_dir(&stage_dir);
+        for (k, v) in &cfg.env {
+            cmd.env(k, v);
+        }
+        cmd.env("BRANCH", branch.as_deref().unwrap_or(""));
+        cmd.env("REPO_URL", cfg.repo.as_deref().unwrap_or(""));
+        cmd.env("PALSHIP_TRIGGER", trigger);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 if let Some(s) = &store {
@@ -175,6 +205,24 @@ pub async fn run_pipeline(
     Ok(all_ok)
 }
 
+/// Detect the current git branch of `dir` (for manual runs).
+fn detect_git_branch(dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if b.is_empty() || b == "HEAD" {
+        None
+    } else {
+        Some(b)
+    }
+}
+
 async fn notify_telegram(chat_id: &str, pipeline: &str, status: &str) -> anyhow::Result<()> {
     let text = format!("{} Pipeline *{}* {}\n{}", if status == "success" { "✅" } else { "❌" }, pipeline, status, chrono::Local::now().format("%H:%M:%S"));
     let url = format!(
@@ -227,10 +275,9 @@ fn emit_log(b: Option<&Arc<Broadcast>>, stage_id: i64, stream: &str, line: &str)
     }
 }
 
-/// Minimal reqwest-lite — avoid heavy dependency, just POST JSON via ureq-style.
+/// Minimal reqwest-lite — avoid heavy dependency, just POST JSON via curl.
 mod reqwest_lite {
     pub async fn post_json(url: &str, body: &serde_json::Value) -> anyhow::Result<()> {
-        // Use curl subprocess — zero deps, works everywhere
         let tmp = std::env::temp_dir().join(format!("palship-telegram-{}.json", std::process::id()));
         std::fs::write(&tmp, serde_json::to_string(body)?)?;
         let status = std::process::Command::new("sh")

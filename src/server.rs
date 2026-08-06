@@ -105,7 +105,17 @@ async fn build_detail(State(state): State<Arc<AppState>>, axum::extract::Path(id
             "logs": logs,
         }));
     }
-    Json(serde_json::json!({ "build_id": id, "stages": stages_json }))
+    let (pipeline, trigger, branch) = store
+        .build_meta(id)
+        .map(|(p, t, b)| (p, t, b))
+        .unwrap_or((String::new(), String::new(), None));
+    Json(serde_json::json!({
+        "build_id": id,
+        "pipeline": pipeline,
+        "trigger": trigger,
+        "branch": branch,
+        "stages": stages_json,
+    }))
 }
 
 async fn trigger_manual(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -115,7 +125,7 @@ async fn trigger_manual(State(state): State<Arc<AppState>>) -> impl IntoResponse
     let store = state.store.clone();
 
     tokio::spawn(async move {
-        let _ = runner::run_pipeline(&dir, cfg, "manual", Some(broadcast), Some(store)).await;
+        let _ = runner::run_pipeline(&dir, cfg, "manual", None, Some(broadcast), Some(store)).await;
     });
 
     Json(serde_json::json!({ "ok": true, "message": "Pipeline triggered" }))
@@ -130,6 +140,7 @@ async fn webhook(State(state): State<Arc<AppState>>, body: String) -> impl IntoR
 
     let event = parsed["ref"].as_str().unwrap_or("");
     let repo = parsed["repository"]["full_name"].as_str().unwrap_or("");
+    let branch = event.rsplit('/').next().map(|s| s.to_string());
 
     // Only trigger on matching repo + branch
     if let Some(expected) = &state.cfg.repo {
@@ -139,21 +150,21 @@ async fn webhook(State(state): State<Arc<AppState>>, body: String) -> impl IntoR
         }
     }
     if let Some(expected) = &state.cfg.branch {
-        let branch = event.rsplit('/').next().unwrap_or("");
-        if branch != expected {
-            log::info!("⏭️  Webhook ignored — branch mismatch: {branch} != {expected}");
+        let branch_name = branch.as_deref().unwrap_or("");
+        if branch_name != expected {
+            log::info!("⏭️  Webhook ignored — branch mismatch: {branch_name} != {expected}");
             return Json(serde_json::json!({ "ok": true, "ignored": "branch mismatch" })).into_response();
         }
     }
 
-    log::info!("🔔 Webhook received: {repo} @ {event}");
+    log::info!("🔔 Webhook received: {repo} @ {event} (branch: {})", branch.as_deref().unwrap_or("?"));
     let dir = state.dir.clone();
     let cfg = state.cfg.clone();
     let broadcast = state.broadcast.clone();
     let store = state.store.clone();
 
     tokio::spawn(async move {
-        let _ = runner::run_pipeline(&dir, cfg, "webhook", Some(broadcast), Some(store)).await;
+        let _ = runner::run_pipeline(&dir, cfg, "webhook", branch, Some(broadcast), Some(store)).await;
     });
 
     Json(serde_json::json!({ "ok": true, "message": "Pipeline triggered" })).into_response()
